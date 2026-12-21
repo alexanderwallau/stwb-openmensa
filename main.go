@@ -10,6 +10,7 @@ import (
 	"log"
 	"net/http"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -70,6 +71,14 @@ func (c *cache) evictExpired() {
 // cacheTTL is the maximum time a response is cached (past dates never change).
 const cacheTTL = 365 * 24 * time.Hour
 
+func menuCacheKey(canteen, date string) string {
+	// Older Sankt Augustin feeds can contain invalid names for up to a year.
+	if canteen == "SanktAugustin" {
+		return canteen + ":v2:" + date
+	}
+	return canteen + ":" + date
+}
+
 // ─── OpenMensa XML generation
 
 // codeRe matches the last parenthesised group in an allergen/additive label,
@@ -83,6 +92,63 @@ func shortCode(s string) string {
 		return m[1]
 	}
 	return s
+}
+
+func (m *Meal) codes() []string {
+	codes := append(slices.Clone(m.Allergens), m.Additives...)
+	for i, label := range codes {
+		codes[i] = shortCode(label)
+	}
+	return codes
+}
+
+var inlineCodesRe = regexp.MustCompile(`[\s\p{Zs}]*\([^()]+\)`)
+
+// Sankt Augustin repeats codes in buffet titles. Keep descriptions like (VEGAN).
+func (m *Meal) Name(canteen string) string {
+	if canteen != "SanktAugustin" || !strings.Contains(m.Title, "(") {
+		return m.Title
+	}
+	codes := m.codes()
+	name := inlineCodesRe.ReplaceAllStringFunc(m.Title, func(group string) string {
+		list := strings.Trim(strings.TrimSpace(group), "()")
+		for _, code := range strings.Split(list, ",") {
+			if !slices.Contains(codes, strings.TrimSpace(code)) {
+				return group
+			}
+		}
+		return ""
+	})
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return m.Title
+	}
+	return name
+}
+
+// OpenMensa limits names and individual notes to 250 characters.
+func splitFeedText(text string) []string {
+	const limit = 250
+	if len(text) <= limit {
+		return []string{text}
+	}
+	var parts []string
+	runes := []rune(strings.TrimSpace(text))
+	for len(runes) > limit {
+		end := limit
+		for end > 0 && runes[end] != ' ' {
+			end--
+		}
+		if end == 0 {
+			end = limit
+		}
+		parts = append(parts, strings.TrimSpace(string(runes[:end])))
+		runes = runes[end:]
+		for len(runes) > 0 && runes[0] == ' ' {
+			runes = runes[1:]
+		}
+	}
+	return append(parts, string(runes))
 }
 
 // xmlDay and its children map to the OpenMensa v2 XML schema.
@@ -148,19 +214,14 @@ func buildXML(canteen, date string, cats []*Category) ([]byte, error) {
 	for _, cat := range cats {
 		xcat := xmlCategory{Name: cat.Title}
 		for _, m := range cat.Meals {
-			// Combine allergens and additives, shortened to their codes for the XML.
+			name := splitFeedText(m.Name(canteen))
 			var notes []string
-			combined := append(m.Allergens, m.Additives...)
-			if len(combined) > 0 {
-				codes := make([]string, len(combined))
-				for i, s := range combined {
-					codes[i] = shortCode(s)
-				}
-				notes = []string{strings.Join(codes, ", ")}
+			if codes := m.codes(); len(codes) > 0 {
+				notes = splitFeedText(strings.Join(codes, ", "))
 			}
 			xcat.Meals = append(xcat.Meals, xmlMeal{
-				Name:  m.Title,
-				Notes: notes,
+				Name:  name[0],
+				Notes: append(notes, name[1:]...),
 				Prices: []xmlPrice{
 					{Role: "student", Value: fmt.Sprintf("%.2f", float64(m.StudentPrice)/100)},
 					{Role: "employee", Value: fmt.Sprintf("%.2f", float64(m.StaffPrice)/100)},
@@ -204,7 +265,7 @@ type server struct {
 }
 
 func (s *server) getOrFetch(canteen, date string) ([]byte, error) {
-	key := canteen + ":" + date
+	key := menuCacheKey(canteen, date)
 	if data, ok := s.cache.get(key); ok {
 		return data, nil
 	}
@@ -227,7 +288,7 @@ func (s *server) fetch(canteen, date string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	s.cache.set(canteen+":"+date, data, cacheTTL)
+	s.cache.set(menuCacheKey(canteen, date), data, cacheTTL)
 	return data, nil
 }
 
@@ -244,7 +305,7 @@ func (s *server) refresh(canteen, date string) {
 		log.Printf("buildXML %s/%s: %v", canteen, date, err)
 		return
 	}
-	s.cache.set(canteen+":"+date, data, cacheTTL)
+	s.cache.set(menuCacheKey(canteen, date), data, cacheTTL)
 	log.Printf("refreshed %s/%s (%d categories)", canteen, date, len(cats))
 }
 
@@ -322,7 +383,7 @@ td.price{text-align:right;white-space:nowrap}
 <body>
 <h1>Mensen Studierendenwerk Bonn</h1>
 <p class="date">{{.Date}}</p>
-{{range .Canteens}}
+{{range $canteen := .Canteens}}
 <section>
   <h2>{{.DisplayName}} <a href="/{{.Slug}}/{{$.Date}}" style="font-size:.8rem;font-weight:normal;color:#888">XML</a></h2>
   {{if .Cats}}
@@ -331,7 +392,7 @@ td.price{text-align:right;white-space:nowrap}
     <tbody>
     {{range .Cats}}{{$cat := .Title}}{{range .Meals}}<tr>
       <td>{{$cat}}</td>
-      <td>{{.Title}}</td>
+      <td>{{.Name $canteen.Slug}}</td>
       <td class="notes">{{notes .}}</td>
       <td class="price">{{price .StudentPrice}}</td>
       <td class="price">{{price .StaffPrice}}</td>
